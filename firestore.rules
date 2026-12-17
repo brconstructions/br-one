@@ -1,0 +1,237 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------------------------------------------------------------- who is calling?
+    function signedIn()   { return request.auth != null; }
+    function hasProfile() {
+      return signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+    function profile() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+    function isActive() { return hasProfile() && profile().active == true; }
+    // ADMIN has absolute authority.
+    function isAdmin()  { return isActive() && profile().role == 'Admin'; }
+
+    // What every other role may do is stored in settings/permissions and edited only by the Admin.
+    function perms()        { return get(/databases/$(database)/documents/settings/permissions).data.roles; }
+    function lvl(mod)       { return perms().get(profile().role, {}).get(mod, 0); }
+    function canView(mod)   { return isActive() && (isAdmin() || lvl(mod) >= 1); }
+    function canEdit(mod)   { return isActive() && (isAdmin() || lvl(mod) >= 2); }
+    function canDelete(mod) { return isActive() && (isAdmin() || lvl(mod) >= 3); }
+    function ownOnly(mod)   { return isActive() && !isAdmin() && perms().get(profile().role, {}).get(mod + '_own', false) == true; }
+
+    // True only for the very first setup batch (creates the first Admin, closes setup).
+    function bootstrapping() {
+      return signedIn()
+        && !exists(/databases/$(database)/documents/settings/bootstrap)
+        && existsAfter(/databases/$(database)/documents/settings/bootstrap)
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'Admin';
+    }
+
+    // ---------------------------------------------------------------- staff accounts
+    // Admin manages everyone. Anyone else with "Staff accounts" access manages only Office / Supervisor / Worker.
+    match /users/{uid} {
+      allow read: if signedIn() && (request.auth.uid == uid || isAdmin() || canView('users') || canEdit('calls'));
+      allow create: if (isAdmin() && request.resource.data.mustChangePassword == true)
+        || (canEdit('users') && request.resource.data.role in ['Office', 'Supervisor', 'Worker']
+            && request.resource.data.mustChangePassword == true)
+        || (request.auth.uid == uid && bootstrapping()
+            && request.resource.data.role == 'Admin' && request.resource.data.active == true);
+      allow update: if isAdmin()
+        || (canEdit('users') && uid != request.auth.uid
+            && resource.data.role in ['Office', 'Supervisor', 'Worker']
+            && request.resource.data.role in ['Office', 'Supervisor', 'Worker'])
+        || (request.auth.uid == uid && resource.data.role == 'Owner'               // one-time upgrade from the old model:
+            && request.resource.data.role == 'Admin'                                // an old Owner may become the Admin, but only
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['role', 'updatedAt'])
+            && perms().keys().hasAny(['Admin']))                                    // while the OLD permissions document still exists
+        || (request.auth.uid == uid && resource.data.mustChangePassword == true      // choosing their own password
+            && request.resource.data.mustChangePassword == false
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['mustChangePassword', 'updatedAt']))
+        || (request.auth.uid == uid                                                  // "last seen" / online status of the person's own copy of BR One
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen', 'online']));
+      allow delete: if isAdmin()
+        || (canEdit('users') && uid != request.auth.uid && resource.data.role in ['Office', 'Supervisor', 'Worker']);
+    }
+
+    // username -> login address. Anyone may look up ONE username (needed to log in); nobody can list them.
+    match /logins/{name} {
+      allow get: if true;
+      allow list: if false;
+      allow create, update, delete: if isAdmin() || canEdit('users');
+    }
+
+    // ---------------------------------------------------------------- settings documents
+    match /settings/bootstrap {
+      allow read: if signedIn();
+      allow create: if bootstrapping();
+      allow update, delete: if false;
+    }
+    match /settings/public {                     // tiny, non-sensitive: customer page on/off + name + phone
+      allow read: if true;
+      allow create, update: if canEdit('company') || bootstrapping();
+      allow delete: if false;
+    }
+    match /settings/permissions {
+      allow read: if signedIn();
+      allow create: if isAdmin() || bootstrapping();
+      allow update: if isAdmin();
+      allow delete: if false;
+    }
+    match /settings/company {
+      allow read: if signedIn();
+      allow create: if canEdit('company') || bootstrapping();
+      allow update: if canEdit('company');
+      allow delete: if false;
+    }
+    match /settings/release {                    // the software version everyone must be on
+      allow read: if signedIn();
+      allow create, update: if canEdit('updates');
+      allow delete: if false;
+    }
+    match /releases/{id} {                       // history of published updates
+      allow read: if canView('updates');
+      allow create: if canEdit('updates');
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------- announcements + activity log
+    match /announcements/{id} {
+      allow read: if canView('announcements');
+      allow create, update: if canEdit('announcements');
+      allow delete: if canDelete('announcements');
+    }
+    match /activity/{id} {
+      allow read: if canView('activity');
+      allow create: if isActive() && request.resource.data.byUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // ---------------------------------------------------------------- office data
+    match /customers/{id} {
+      allow read: if canView('customers');
+      allow create, update: if canEdit('customers');
+      allow delete: if canDelete('customers');
+    }
+    match /enquiries/{id} {                                  // people who visited the office (same permission as Customers)
+      allow read: if canView('customers');
+      allow create, update: if canEdit('customers');
+      allow delete: if canDelete('customers');
+    }
+    match /quotes/{id} {
+      allow read: if canView('quotes');
+      allow create, update: if canEdit('quotes');
+      allow delete: if canDelete('quotes');
+    }
+    match /invoices/{id} {
+      allow read: if canView('invoices');
+      allow create, update: if canEdit('invoices');
+      allow delete: if canDelete('invoices');
+    }
+    match /counters/quote {
+      allow read: if canEdit('quotes');
+      allow create: if canEdit('quotes') && request.resource.data.n == 1;
+      allow update: if canEdit('quotes') && request.resource.data.n == resource.data.n + 1;
+    }
+    match /counters/invoice {
+      allow read: if canEdit('invoices');
+      allow create: if canEdit('invoices') && request.resource.data.n == 1;
+      allow update: if canEdit('invoices') && request.resource.data.n == resource.data.n + 1;
+    }
+    match /expenses/{id} {
+      allow read: if canView('expenses');
+      allow create, update: if canEdit('expenses');
+      allow delete: if canDelete('expenses');
+    }
+    match /sites/{id} {
+      allow read: if canView('sites');
+      allow create, update: if canEdit('sites');
+      allow delete: if canDelete('sites');
+    }
+
+    // ---------------------------------------------------------------- attendance (check-in / check-out sessions + timesheets)
+    match /timesheets/{id} {
+      allow read: if canView('timesheets')
+        && (!ownOnly('timesheets') || resource.data.uid == request.auth.uid);
+      allow create: if canEdit('timesheets')
+        && (!ownOnly('timesheets') || request.resource.data.uid == request.auth.uid);
+      allow update: if canEdit('timesheets')
+        && (!ownOnly('timesheets')
+            || (resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid));
+      allow delete: if canDelete('timesheets');
+    }
+
+    // ---------------------------------------------------------------- workers (names on the daily attendance sheet)
+    match /workers/{id} {
+      allow read: if canView('timesheets') && !ownOnly('timesheets');
+      allow create, update, delete: if canEdit('timesheets') && !ownOnly('timesheets');
+    }
+
+    // ---------------------------------------------------------------- customers raising issues / feedback
+    function publicOpen() {
+      return get(/databases/$(database)/documents/settings/public).data.open == true;
+    }
+    function publicIssueOk() {
+      let d = request.resource.data;
+      return publicOpen()
+        && d.keys().hasOnly(['title', 'customer', 'phone', 'site', 'description', 'source', 'status',
+                             'priority', 'date', 'createdAt', 'createdBy', 'createdByName'])
+        && d.keys().hasAll(['title', 'customer', 'phone', 'description', 'source', 'status',
+                            'priority', 'createdAt', 'createdBy'])
+        && d.title is string && d.title.size() > 2 && d.title.size() <= 120
+        && d.customer is string && d.customer.size() > 0 && d.customer.size() <= 80
+        && d.phone is string && d.phone.size() <= 30
+        && (!('site' in d) || (d.site is string && d.site.size() <= 120))
+        && d.description is string && d.description.size() <= 2000
+        && d.source == 'Customer form' && d.status == 'New' && d.priority == 'Normal'
+        && d.createdBy == 'public' && d.createdAt == request.time;
+    }
+    function publicFeedbackOk() {
+      let d = request.resource.data;
+      return publicOpen()
+        && d.keys().hasOnly(['customer', 'site', 'rating', 'comment', 'contact', 'date',
+                             'createdAt', 'createdBy', 'createdByName'])
+        && d.keys().hasAll(['customer', 'rating', 'createdAt', 'createdBy'])
+        && d.customer is string && d.customer.size() > 0 && d.customer.size() <= 80
+        && (!('site' in d) || (d.site is string && d.site.size() <= 120))
+        && d.rating is int && d.rating >= 1 && d.rating <= 5
+        && (!('comment' in d) || (d.comment is string && d.comment.size() <= 1500))
+        && (!('contact' in d) || (d.contact is string && d.contact.size() <= 80))
+        && d.createdBy == 'public' && d.createdAt == request.time;
+    }
+    match /issues/{id} {
+      allow read: if canView('issues');
+      allow create: if canEdit('issues') || publicIssueOk();
+      allow update: if canEdit('issues');
+      allow delete: if canDelete('issues');
+    }
+    match /feedback/{id} {
+      allow read: if canView('feedback');
+      allow create: if canEdit('feedback') || publicFeedbackOk();
+      allow update: if canEdit('feedback');
+      allow delete: if canDelete('feedback');
+    }
+
+    // ---------------------------------------------------------------- calling staff to the cabin
+    // Anyone with "Call staff" access may ring someone; the person being called can only answer (or miss) their own call.
+    match /calls/{id} {
+      allow read: if canView('calls') || (isActive() && resource.data.toUid == request.auth.uid);
+      allow create: if canEdit('calls') && request.resource.data.fromUid == request.auth.uid
+        && request.resource.data.status == 'ringing'
+        && request.resource.data.toUid is string && request.resource.data.toUid != request.auth.uid
+        && request.resource.data.message is string && request.resource.data.message.size() <= 120
+        && get(/databases/$(database)/documents/users/$(request.resource.data.toUid)).data.active == true;
+      allow update: if (isActive() && resource.data.toUid == request.auth.uid && resource.data.status == 'ringing'
+            && request.resource.data.status in ['coming', 'missed']
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'answeredAt']))
+        || (isActive() && resource.data.fromUid == request.auth.uid && resource.data.status == 'ringing'
+            && request.resource.data.status in ['cancelled', 'missed']
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'closedAt']));
+      allow delete: if canDelete('calls');
+    }
+
+    // everything else is closed
+  }
+}
